@@ -1,0 +1,22 @@
+{
+  "active": "proposed",
+  "agent_presets": {"A": "proposed", "B": "proposed", "C": "proposed"},
+  "profiles": {
+    "proposed": {
+      "provider_id": "proposed-endpoint",
+      "base_url": "https://example.invalid/v1",
+      "api": "openai-chat-completions",
+      "model": "proposed-model",
+      "credential_ref": "env:HARNESS_API_KEY",
+      "system_prompt": "依据任务和证据工作；没有证据时明确说明。",
+      "workspace": ".",
+      "timeout_ms": 10000,
+      "max_output": 1024,
+      "max_turns": 8,
+      "max_context_chars": 60000,
+      "retries": 0,
+      "network": false,
+      "tools": []
+    }
+  }
+}
