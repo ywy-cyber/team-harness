@@ -1,30 +1,72 @@
-# Team Harness
+# TeamHarness
 
-本地多 Agent 协作工作台。用户在聊天框同时向会话成员发送消息。Agent 通过原生工具公开发言或点对点交流。右侧工作流展示任务、事项、Agent 状态和交互记录。
+在一个本机会话里，让多个 Agent 共享工作区、各自保留上下文，并行推进一个或多个目标。用户可以在主对话看进展、在问题卡上做决定，也可以点成员名回到消息发出时的上下文。
 
-## 本地运行
+**已有服务？** 打开 [本机工作台](http://127.0.0.1:8765/)，在「Harness 管理」配置供应商、模型和 Agent，在会话管理中选择成员、工作区和权限。用实际成员 ID 替换下面的示例：
 
-需要 Node.js 22.19 或更新版本、pnpm、Python 3，以及版本均为 `1.7.0` 的 Pi `@earendil-works/pi-agent-core` 和 `@earendil-works/pi-ai`。如 Pi 不在默认安装路径，把 `PI_MODULES_ROOT` 指向同时包含这两个模块目录的 `@earendil-works` 目录。
+```text
+/goal @Build @Review 修复导出失败，分别提交复现步骤、修复和复核证据
+/goal @Review 独立检查安装说明，列出无法验证的步骤 --non-blocking
+```
+
+两行可以一起发送。第一行由两人共同推进；第二行不等待第一个目标完成，但同一成员一次只执行一个前台派发。非阻塞表示不等用户裁决，不表示自动通过验收。
+
+| 想做什么 | 入口 |
+|---|---|
+| 对话、管理目标、答复问题、过滤事件、回看上下文 | [工作台与协作](docs/workflow.md) |
+| 配置模型、预算、Agent、提示词和 Skills | [配置指南](docs/configuration.md) |
+| 绑定目录、选择权限、排查 Bash 不可用 | [工作区](docs/session-workspace.md) · [权限](docs/harness-permissions.md) |
+| 了解广播、私信、异步回执和目标报告 | [工具协议](docs/tools.md) |
+| 接入脚本、排查运行状态 | [HTTP 与 CLI](docs/API.md) · [运行时与存储](docs/runtime-boundaries.md) |
+| 组织可复现的独立测试 | [验收流程](docs/acceptance-campaign.md) · [题库](tests/manual-acceptance-cases.md) |
+
+离线防御评估：[10 名 DeepSeek 成员的日志审查镜像](docs/log-review.md)。
+
+## 首次安装
+
+以下命令在仓库根目录执行，使用 Node.js 24、npm、pnpm 和支持 Rust 2024 edition 的稳定版 Cargo。Rust 服务提供静态页面和 API，Node 运行 Pi worker。只在受信任的本机使用，不要把服务直接暴露给公网。
 
 ```sh
+npm ci --ignore-scripts
 pnpm --dir src/interfaces/web install --frozen-lockfile
-pnpm --dir src/interfaces/web build
-node src/interfaces/cli/main.mjs help
-node src/interfaces/cli/main.mjs accept --stage all
+for crate in r5-sealed-api team-runtime-host sqlite-manual-dispatch; do
+  cargo fetch --locked --manifest-path "src/prototypes/$crate/Cargo.toml"
+done
+mkdir -p var/data var/workspaces/default
+test -f configs/teamharness.json || cp configs/teamharness.example.json configs/teamharness.json
+test -f var/data/harness.sqlite || node src/interfaces/cli/main.mjs init-db --db var/data/harness.sqlite
+node src/interfaces/cli/main.mjs config --file configs/teamharness.json
 ```
 
-使用本机启动管理器时，配置以下启动命令。在仅供自己访问的本机开发环境，也可以直接运行这条命令。
+示例关闭供应商联网。实际对话前按[配置指南](docs/configuration.md)核对端点、协议和模型，设置凭据引用对应的环境变量并明确启用 `network`。不要提交实际配置、环境变量值、会话库、工作区或测试日志。
+
+## 构建和启动
+
+每次使用新的发布目录。首次安装先完成上面的依赖准备；打包阶段使用离线、锁定的 Cargo 构建。以下示例在同一个终端依次执行，任一步失败都不要切换服务。
 
 ```sh
-HARNESS_LAUNCHER_APPROVED=1 node src/interfaces/cli/main.mjs serve --file configs/teamharness.example.json --port 8765
+release="var/releases/local-$(date +%Y%m%d-%H%M%S)"
+pnpm --dir src/interfaces/web build
+node scripts/build-cutover-package.mjs --release --out "$release/package"
+node scripts/verify-cutover-package.mjs --out "$release/package"
+cp -R src/interfaces/web/out "$release/web"
+node scripts/serve-persistent.mjs "$release"
 ```
 
-打开 <http://127.0.0.1:8765>。示例配置关闭模型网络。接入真实模型时，把示例复制为已忽略的 `configs/teamharness.json`，设置兼容 OpenAI Chat Completions 的 HTTPS 端点和模型，明确启用 `network`，并通过 `credential_ref` 引用环境变量，例如 `env:HARNESS_API_KEY`。默认 SQLite 位于 `var/data/`。
+正式入口固定为 `127.0.0.1:8765`。更新前先构建验证，再确认所有会话和后台作业空闲、停止旧服务，最后执行启动命令。重启已有版本时把 `release` 设为实际目录，不要重新初始化数据库。发布包须与本机平台、架构和 Node 版本匹配。
 
-## 源码结构
+默认不开放完全访问。仅在信任成员和工作区时，才用 `TEAMHARNESS_ENABLE_FULL_ACCESS=1 node scripts/serve-persistent.mjs "$release"` **替代**普通启动。该开关允许选择此档，不会把所有会话升权。完全访问的 Bash 可使用宿主账号的文件和网络权限，无逐条审批。
 
-- `contracts/` 与 `scripts/` 提供协议契约及类型生成。
-- `src/domain/` 和 `src/application/` 管理领域规则、会话、调度与 Agent 协作。
-- `src/infrastructure/` 提供 SQLite、Pi、模型网关与工具执行。
-- `src/interfaces/` 提供 Web 工作台、HTTP 和 CLI。
-- `tests/` 包含离线测试。接口见 [API 文档](docs/API.md)。
+普通重启保留会话和文件。专用 `work` 调试重置与独立验收不是普通启动步骤，见[隔离规则](docs/acceptance-campaign.md)。
+
+## 验收
+
+```sh
+node --test --test-concurrency=1 tests/v9-goal-web.test.mjs tests/rust-pi-chat-tools.test.mjs tests/rust-pi-direct-tools.test.mjs tests/chat-skills.test.mjs tests/pi-async-tools.test.mjs
+cargo test --locked --manifest-path src/prototypes/parse-command/Cargo.toml
+cargo test --locked --manifest-path src/prototypes/permission-policy/Cargo.toml
+cargo test --locked --manifest-path src/prototypes/team-runtime-host/Cargo.toml
+cargo test --locked --manifest-path src/prototypes/r5-sealed-api/Cargo.toml
+```
+
+以上是针对现行路径的回归，不代表所有历史夹具或真实供应商已通过。涉及运行链路时，保留复现、失败回执、修复前后对比；再用隔离会话验证真实模型、工具副作用、UI 和 API，明确记录未能验证的部分。历史迁移材料见[归档](docs/archive/README.md)，不用于安装或判定当前功能。

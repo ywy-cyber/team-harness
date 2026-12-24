@@ -1,20 +1,20 @@
-import fs from 'node:fs';
-import os from 'node:os';
-import path from 'node:path';
-import {pathToFileURL} from 'node:url';
 import {ensure} from './config.mjs';
 
+// Normal Node resolution from the repository. Versions are pinned by the runtime lockfile.
 let loaded;
-export async function pi() {
-  if (loaded) return loaded;
-  const root = process.env.PI_MODULES_ROOT || path.join(os.homedir(),
-    '.npm-global/lib/node_modules/@earendil-works/pi-coding-agent/node_modules/@earendil-works');
-  for (const name of ['pi-agent-core', 'pi-ai']) {
-    const manifest = JSON.parse(fs.readFileSync(path.join(root, name, 'package.json'), 'utf8'));
-    ensure(manifest.version === '1.7.0', 'engine_version', `${name} 需已验证的1.7.0，实际${manifest.version}；停止，不安装`);
-  }
-  const [core, ai] = await Promise.all(['pi-agent-core', 'pi-ai'].map(name =>
-    import(pathToFileURL(path.join(root, name, 'dist/index.js')).href)));
-  loaded = {Agent: core.Agent, Stream: ai.AssistantMessageEventStream};
-  return loaded;
+export function pi() {
+  return loaded ??= Promise.all([import('@earendil-works/pi-agent-core'), import('@earendil-works/pi-ai')])
+    .then(([core, ai]) => ({Agent: core.Agent, Stream: ai.AssistantMessageEventStream,
+      isContextOverflow: ai.isContextOverflow, isRecoverableLength: ai.isRecoverableLength}));
+}
+
+let compactionLoaded;
+export function piCompaction() {
+  return compactionLoaded ??= (async () => {
+    const entry = import.meta.resolve('@earendil-works/pi-coding-agent');
+    const compaction = await import(new URL('core/compaction/compaction.js', entry));
+    ensure(typeof compaction.prepareCompaction === 'function' && typeof compaction.compact === 'function',
+      'engine_version', 'Pi compaction API mismatch; reinstall project dependencies using npm ci');
+    return compaction;
+  })();
 }

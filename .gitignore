@@ -1,14 +1,19 @@
 /*
 !/.gitignore
 !/README.md
+!/Dockerfile
+!/.dockerignore
+!/.gitlab-ci.yml
+!/package.json
+!/package-lock.json
 !/configs/
 !/contracts/
 !/docs/
 !/scripts/
 !/src/
 !/tests/
-/devlog.md
-/construction_notes.md
+!/devlog.md
+!/construction_notes.md
 /tmp/
 /credentials/
 /backend/data/
@@ -17,6 +22,7 @@
 /doc_project_startup/runtime/
 /configs/*.local.json
 /configs/teamharness.json
+/configs/teamharness.credentials.json
 /src/interfaces/web/.next/
 /src/interfaces/web/out/
 **/.env
@@ -32,3 +38,8 @@
 **/auth_tokens.json
 **/credentials/
 **/.DS_Store
+
+# Rust 构建产物
+**/target/
+/src/prototypes/*/target/
+**/target/**

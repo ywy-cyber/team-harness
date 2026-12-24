@@ -1,35 +1,52 @@
 "use client";
 
 import { useEffect, useId, useRef, useState, type KeyboardEvent } from "react";
-import { ArrowUp, CornerDownLeft } from "lucide-react";
+import { ArrowUp, CornerDownLeft, X } from "lucide-react";
+import { replyText, type MessageReply } from "@/lib/message-reply";
+import { toast } from "sonner";
 
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
+import { mergeAgentIds } from "@/lib/harness-api";
 
 const QUICK_COMMANDS = [
-  { name: "/new_task", arguments: "目标 @A @B" },
-  { name: "/satisfy_task", arguments: "T-0001 证据" },
-  { name: "/event", arguments: "事项 | 说明 @A" },
+  { name: "/goal", arguments: "@A @B 目标文本 · 每行一个目标" },
+  { name: "/compact", arguments: "@A, @B · 压缩指定成员的上下文" },
+  { name: "/goal list", arguments: "" },
+  { name: "/goal pause", arguments: "G-0001" },
+  { name: "/goal resume", arguments: "G-0001" },
+  { name: "/goal cancel", arguments: "G-0001" },
   { name: "/add_agent", arguments: "@C" },
   { name: "/remove_agent", arguments: "@C" },
   { name: "/list_agent", arguments: "" },
+  { name: "/commander_permission", arguments: "@A @B · 增授指挥官权限，不带参数查看" },
+  { name: "/commander_permission revoke", arguments: "@A · 撤销指定成员权限" },
+  { name: "/permissions", arguments: "· 管理当前会话的权限档位" },
   { name: "/stop", arguments: "" },
   { name: "/help", arguments: "" },
 ];
 
+export type ComposerDraft = {text: string; reply: MessageReply | null; sending: boolean};
+
 export function Composer({
   onSend,
+  draft,
+  updateDraft,
   disabled,
   participants,
   presets,
+  libraryAgents = [],
 }: {
   onSend: (text: string, requestId?: string) => Promise<boolean>;
+  draft: ComposerDraft;
+  updateDraft: (update: (previous: ComposerDraft) => ComposerDraft) => void;
   disabled?: boolean;
   participants: string[];
   presets: string[];
+  /** Agent 版本库里的 agent id（`versions[].id` 去重）；读不到时留空即可。 */
+  libraryAgents?: string[];
 }) {
-  const [text, setText] = useState("");
-  const [sending, setSending] = useState(false);
+  const {text, reply, sending} = draft;
   const [focused, setFocused] = useState(false);
   const [composing, setComposing] = useState(false);
   const [dismissed, setDismissed] = useState(false);
@@ -37,24 +54,33 @@ export function Composer({
   const [caret, setCaret] = useState(0);
   const input = useRef<HTMLTextAreaElement>(null);
   const activeOption = useRef<HTMLButtonElement>(null);
-  const requestId = useRef<string | undefined>(undefined);
-  const draftRevision = useRef(0);
   const submitting = useRef(false);
   const menuId = useId();
-  const prefix = text.trimStart();
+  useEffect(() => {
+    if (reply) input.current?.focus();
+  }, [reply]);
+  const prefix = reply ? "" : text.trimStart();
   const mention = /(?:^|[\s,，;；])@([A-Za-z0-9_\-\u4e00-\u9fa5]*)$/.exec(text.slice(0, caret));
   const mentionStart = mention ? caret - mention[1].length - 1 : caret;
   const mentionEnd = caret + (text.slice(caret).match(/^[A-Za-z0-9_\-\u4e00-\u9fa5]*/)?.[0].length ?? 0);
   const adding = /^\/add_agent\s/i.test(prefix);
-  const candidates = adding ? presets.filter((agent) => !participants.includes(agent)) : participants;
+  // Agent 候选合并去重后再排除已在会话里的成员；库外名字提交时会被后端拒绝。
+  const candidates = adding
+    ? mergeAgentIds(presets, libraryAgents).filter((agent) => !participants.includes(agent))
+    : prefix.startsWith("/") ? participants : ["all", ...participants.filter((agent) => agent.toLowerCase() !== "all")];
+  const lineStart = text.slice(0, caret).lastIndexOf("\n") + 1;
+  const line = text.slice(lineStart, caret).trimStart().toLowerCase();
+  const batch = lineStart > 0 && /^\/goal\s/i.test(prefix);
   const matches = mention
     ? candidates
         .filter((agent) => agent.toLowerCase().startsWith(mention[1].toLowerCase()))
-        .map((agent) => ({ name: `@${agent}`, arguments: "" }))
-    : /^\/[a-z_]*$/i.test(prefix) && !prefix.includes("\n")
-      ? QUICK_COMMANDS.filter((command) => command.name.startsWith(prefix.toLowerCase()))
+        .map((agent) => ({ name: `@${agent}`, arguments: agent === "all" && !prefix.startsWith("/") ? "全体 Agent" : "" }))
+    : !reply && /^\/(?:[a-z_]*|goal [a-z]+)$/.test(line) && caret === text.length && (!lineStart || batch)
+      ? QUICK_COMMANDS.filter((command) => command.name.startsWith(line) && (!batch || command.name === "/goal"))
       : [];
-  const menuOpen = focused && !composing && !dismissed && !disabled && !sending && matches.length > 0;
+  const compactTargetComplete = /^\/compact\s/i.test(prefix) && caret === text.length &&
+    mention && participants.includes(mention[1]);
+  const menuOpen = focused && !composing && !dismissed && !disabled && !sending && !compactTargetComplete && matches.length > 0;
   const selectedIndex = activeIndex < matches.length ? activeIndex : 0;
   const activeId = menuOpen ? `${menuId}-${selectedIndex}` : undefined;
 
@@ -64,39 +90,46 @@ export function Composer({
 
   async function submit(event?: React.FormEvent) {
     event?.preventDefault();
-    const value = text.trim();
-    if (!value || disabled || submitting.current) return;
-    if (/^\/new_task(?:\s|$)/i.test(value)) requestId.current ??= crypto.randomUUID();
-    const revision = draftRevision.current;
+    if (!text.trim() || disabled || sending || submitting.current) return;
+    const value = reply ? replyText(reply, text) : text.trim();
+    if (reply && value.length > 20000) {
+      toast.error("引用和回复合计超过 20000 字符，请缩短回复或取消引用。");
+      return;
+    }
+    if (reply?.restricted && !window.confirm("引用的私信或点对点原文将随回复发送到群聊，所有成员均可见。继续发送？")) return;
+    if (/^\/compact\s+@/i.test(value)) {
+      editDraft("");
+      setCaret(0);
+      setDismissed(true);
+      void onSend(value);
+      return;
+    }
+    const submitted = {...draft, sending: true};
     submitting.current = true;
-    setSending(true);
+    updateDraft(() => submitted);
+    let accepted = false;
     try {
-      const accepted = await onSend(value, requestId.current);
-      if (accepted && revision === draftRevision.current) {
-        requestId.current = undefined;
-        setText("");
-      }
+      accepted = await onSend(value);
     } finally {
       submitting.current = false;
-      setSending(false);
+      const clear = accepted;
+      updateDraft(previous => !previous.sending ? previous : clear && previous === submitted
+        ? {text: "", reply: null, sending: false}
+        : {...previous, sending: false});
     }
   }
 
   function editDraft(next: string) {
-    if (next !== text) {
-      draftRevision.current += 1;
-      requestId.current = undefined;
-      setText(next);
-    }
+    updateDraft(previous => next === previous.text ? previous : {...previous, text: next});
   }
 
   function complete(command: (typeof QUICK_COMMANDS)[number]) {
     const tail = text.slice(mentionEnd);
     const insertion = mention
       ? `${text.slice(0, mentionStart)}${command.name}${/^\s/.test(tail) ? "" : " "}`
-      : `${command.name}${command.arguments ? " " : ""}`;
+      : `${text.slice(0, lineStart)}${command.name}${command.arguments ? " " : ""}`;
     setDismissed(true);
-    editDraft(mention ? insertion + tail : insertion);
+    editDraft(insertion + (mention ? tail : ""));
     setCaret(insertion.length);
     requestAnimationFrame(() => {
       input.current?.focus();
@@ -136,6 +169,17 @@ export function Composer({
     <form onSubmit={submit} className="terminal-gutter border-t border-border bg-background py-3">
       <div>
         <div className="relative rounded-md border border-border bg-card p-2 transition-colors focus-within:border-primary/60">
+          {reply && <div className="mb-2 flex items-start gap-2 rounded border-l-2 border-primary bg-muted/60 px-3 py-2 text-xs">
+            <div className="min-w-0 flex-1">
+              <strong>{reply.agent ? `@${reply.agent}` : reply.source} · ref: {reply.id}</strong>
+              {reply.restricted && <span className="ml-2 text-amber-600 dark:text-amber-300">引用将公开到群聊</span>}
+              <p className="mt-1 line-clamp-2 whitespace-pre-wrap text-muted-foreground wrap-anywhere">{reply.content}</p>
+            </div>
+            <button type="button" aria-label="取消引用" className="cursor-pointer rounded p-1 hover:bg-muted"
+              onClick={() => updateDraft(previous => ({...previous, reply: null}))}>
+              <X className="size-4" />
+            </button>
+          </div>}
           {menuOpen && (
             <div className="absolute inset-x-0 bottom-full z-20 mb-2 max-w-md rounded-md border border-border bg-card font-mono shadow-lg">
               <div id={`${menuId}-hint`} className="border-b border-border px-2.5 py-1.5 text-[11px] text-muted-foreground">
@@ -215,7 +259,7 @@ export function Composer({
           </div>
         </div>
         <p className="mt-2 text-[10.5px] text-muted-foreground">
-          输入/help查看所有命令
+          {/^\/goal(?:\s|$)/i.test(prefix) ? "/goal @成员 目标文本 [--max-rounds=5] [--non-blocking] · 每行一个目标" : "输入 /help 查看所有命令"}
         </p>
       </div>
     </form>

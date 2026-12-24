@@ -1,61 +1,134 @@
-import {pi} from '../infrastructure/pi.mjs';
+import {pi, piCompaction} from '../infrastructure/pi.mjs';
 import {complete, assistant} from '../infrastructure/provider.mjs';
 import {ensure, redact} from '../infrastructure/config.mjs';
-import {validate} from '../infrastructure/tools.mjs';
+import {validate} from '../infrastructure/tool-schema.mjs';
 import {modelFailure, toolFailure} from '../infrastructure/trace.mjs';
+import {autoCompactor} from './auto-compaction.mjs';
 
 function orderChannelResults(context) {
   const messages = [...context.messages];
   for (const [index, message] of messages.entries()) {
-    if (!message.teamConflictCallId) continue;
+    if (!message.teamConflictCallId || messages[index + 1]?.toolCallId === message.teamConflictCallId) continue;
     let start = index;
     while (start > 0 && messages[start - 1].role === 'toolResult') start--;
     const offset = messages.slice(start, index).findIndex(result =>
       result.toolCallId === message.teamConflictCallId);
     ensure(offset !== -1, 'context', '公开发言缺少对应的信道冲突工具响应');
     const [conflict] = messages.splice(start + offset, 1);
-    messages.splice(index - 1, 0, conflict);
+    messages.splice(index, 0, conflict);
+  }
+  for (const result of context.messages.filter(entry => entry.teamAsyncConflictSeq)) {
+    const index = messages.indexOf(result);
+    const publication = messages.find(entry => entry.teamBroadcastSeq === result.teamAsyncConflictSeq);
+    if (!publication || !messages[index - 1]?.teamAsyncEnvelope || publication.teamConflictCallId) continue;
+    messages.splice(messages.indexOf(publication), 1);
+    messages.splice(messages.indexOf(result), 0, {...publication, teamConflictCallId: result.toolCallId});
   }
   return {...context, messages};
 }
 
-export async function createAgent(settings, {transport, messages = [], tools = [], onEvent = () => {}, beforeRequest,
-  recoverableTools = [], terminalTools = [], preloadNext, bareFinalReminder, onFailure, onProviderContext} = {}) {
-  const {Agent, Stream} = await pi();
-  let turns = 0;
-  let toolError = false;
+async function createAgent(settings, {transport, messages = [], tools = [], onEvent = () => {}, beforeRequest,
+  terminalTools = [], preloadNext, bareFinalReminder, onFailure, onProviderContext, onContextInput,
+  projectRoleMessages, prepareProviderContext, streamProvider = false, onProviderResponse, preloadToolResults,
+  onCompacted, onProviderError, persistedCount = 0} = {}) {
+  const {Agent, Stream, isContextOverflow, isRecoverableLength} = await pi();
+  let recoveryAttempted = false;
+  let unknownOutcome = false;
   let stoppedByTool = false;
   let reminded = false;
-  let steeringRequest = false;
   let channelConflict;
-  const repairs = new Map();
-  const pendingRepairs = new Set();
+  let prepared = [];
   const toolArguments = new Map();
   const skippedTools = new Map();
-  const canRepair = (name, args, result) => {
-    if (!recoverableTools.includes(name) || result?.details?.unknown) return false;
-    if (result?.details?.recoverable === true) return true;
-    const tool = tools.find(candidate => candidate.name === name);
-    try { validate(tool.parameters, args); } catch { return true; }
-    return false;
-  };
+  const backgroundTools = new Set(tools.filter(tool => tool.markBackground).map(tool => tool.name));
+  const automatic = !prepareProviderContext && settings.compaction?.enabled
+    ? autoCompactor(settings, {transport, beforeSend: beforeRequest, streamProvider, backgroundTools, onCompacted, onProviderError,
+      history: messages.slice(0, persistedCount)})
+    : null;
+  const prepare = prepareProviderContext ?? automatic?.prepare;
   const streamFn = (model, context, options) => {
     const stream = new Stream();
     queueMicrotask(async () => {
       let result;
       let duringProvider = false;
+      let streamStarted = false;
       try {
-        ensure(!toolError, 'tool_error', '工具调用失败，停止；未把后续普通回复视为成功');
+        ensure(!unknownOutcome, 'unknown_outcome', '工具执行结果未知，停止运行');
         await beforeRequest?.();
-        if (!steeringRequest) ensure(++turns <= settings.max_turns, 'turn_limit', '已达 max_turns，停止');
-        steeringRequest = false;
-        const outbound = onProviderContext ? orderChannelResults(context) : context;
-        ensure(JSON.stringify(outbound).length <= settings.max_context_chars, 'context_limit', '上下文达到限制；未静默裁剪目标');
-        duringProvider = true;
-        result = await complete(settings, outbound, options?.signal, transport);
-        duringProvider = false;
-        onProviderContext?.(outbound);
-        ensure(!pendingRepairs.size || result.stopReason === 'toolUse', 'tool_error', '原生提交尚未修复，不能用普通回复掩盖失败');
+        const canonical = orderChannelResults(context);
+        onContextInput?.(canonical.messages);
+        let forceCompaction = false;
+        let outbound;
+        for (;;) {
+          outbound = canonical;
+          const roles = projectRoleMessages ? await projectRoleMessages() : [];
+          if (prepare) {
+            outbound = await prepare(outbound, options?.signal, roles, forceCompaction);
+            await beforeRequest?.();
+          }
+          if (projectRoleMessages && !automatic) {
+            await beforeRequest?.();
+            const first = outbound.messages.findIndex(message => message.role !== 'system');
+            const index = first < 0 ? outbound.messages.length : first;
+            const rest = outbound.messages.slice(index);
+            outbound = {...outbound, messages: [...outbound.messages.slice(0, index),
+              ...(roles.render ? roles.render(rest) : [...roles, ...rest])]};
+          }
+          if (settings.compaction?.enabled && prepare && !automatic) {
+            const implementation = await piCompaction();
+            ensure(!implementation.shouldCompact(implementation.estimateContextTokens(outbound.messages).tokens,
+              settings.compaction.contextWindow, settings.compaction),
+            'context_limit', '含固定规范和个人提示词的上下文仍超出 token 预留阈值');
+          } else if (!automatic) {
+            ensure(JSON.stringify(outbound).length <= settings.max_context_chars, 'context_limit', '上下文达到限制；未静默裁剪目标');
+          }
+          duringProvider = true;
+          const recoverable = Boolean(settings.compaction?.enabled && prepare &&
+            !recoveryAttempted && !options?.signal?.aborted);
+          try {
+            // 压缩恢复接管后不再叠加 provider 的提高输出上限重试。
+            const requestSettings = settings.compaction?.enabled && prepare && !automatic
+              ? {...settings, length_retry_max_output: undefined} : settings;
+            result = await complete(requestSettings, outbound, options?.signal, transport,
+              {stream: streamProvider, beforeSend: streamProvider ? beforeRequest : undefined, onProviderResponse, onProviderError, backgroundTools,
+                onProviderPartial: () => {
+                  let previous = {thinking: '', text: ''};
+                  return message => {
+                    const values = {thinking: message.reasoning_content, text: message.content};
+                    const partial = assistant(settings, {reasoning_content: values.thinking, content: values.text});
+                    if (!streamStarted) {
+                      streamStarted = true;
+                      stream.push({type: 'start', partial: {...partial, content: []}});
+                    }
+                    for (const kind of ['thinking', 'text']) {
+                      if (values[kind] === previous[kind]) continue;
+                      const contentIndex = partial.content.findIndex(block => block.type === kind);
+                      if (contentIndex < 0) continue;
+                      if (!previous[kind]) stream.push({type: `${kind}_start`, contentIndex, partial});
+                      stream.push({type: `${kind}_delta`, contentIndex, delta: values[kind].slice(previous[kind].length), partial});
+                    }
+                    previous = values;
+                  };
+                }});
+          } catch (error) {
+            if (!recoverable || error.contextOverflow !== true) throw error;
+            recoveryAttempted = true;
+            forceCompaction = true;
+            duringProvider = false;
+            continue;
+          }
+          duringProvider = false;
+          automatic?.accepted(outbound);
+          onProviderContext?.(outbound, result, canonical, context.messages);
+          if (recoverable && result.usageKnown && !result.content.some(block => block.type === 'toolCall') &&
+            (isContextOverflow(result, settings.compaction.contextWindow) ||
+              (!automatic && isRecoverableLength(result, settings.max_output))) && result.stopReason !== 'stop') {
+            recoveryAttempted = true;
+            forceCompaction = true;
+            continue;
+          }
+          break;
+        }
         if (bareFinalReminder && !result.content.some(block => block.type === 'toolCall')) {
           result = {...result, teamInternal: true};
         }
@@ -75,51 +148,63 @@ export async function createAgent(settings, {transport, messages = [], tools = [
   const agent = new Agent({initialState: {systemPrompt: settings.system_prompt,
     model: {id: settings.model, api: settings.api, provider: settings.provider_id},
     tools, messages: structuredClone(messages)}, streamFn, toolExecution: 'sequential',
-    prepareNextTurnWithContext: preloadNext ? () => {
-      const pending = preloadNext();
-      if (!channelConflict) return {messages: pending};
-      const {callId, message} = channelConflict;
-      channelConflict = undefined;
-      return {messages: [{...message, teamConflictCallId: callId}, ...pending.filter(preload =>
-        preload.teamBroadcastSeq !== message.teamBroadcastSeq)]};
-    } : undefined,
+    ...(preloadToolResults ? {steeringMode: 'all'} : {}),
+    prepareNextTurnWithContext: preloadNext ? () => ({messages: prepared.splice(0)}) : undefined,
     finishTurn: ({message}, signal) => {
       if (stoppedByTool) return {action: 'end'};
-      if (signal?.aborted || !message.teamInternal || message.stopReason !== 'stop' ||
-        !message.content.some(block => block.type === 'text' && block.text.trim())) return;
+      if (!signal?.aborted) {
+        const completed = preloadToolResults?.() ?? [];
+        prepared = preloadNext?.(completed.length > 0, channelConflict?.seq) ?? [];
+        if (channelConflict) {
+          const {callId, seq} = channelConflict;
+          channelConflict = undefined;
+          const index = prepared.findIndex(entry => entry.teamBroadcastSeq === seq);
+          if (index < 0) {
+            message.teamDeferred = true;
+            return {action: 'end'};
+          }
+          const [publication] = prepared.splice(index, 1);
+          prepared.unshift({...publication, teamConflictCallId: callId});
+        }
+        if (prepared.some(entry => entry.teamBroadcastSeq)) completed.push(...(preloadToolResults?.() ?? []));
+        for (const result of completed) agent.steer(result);
+        if (completed.length || prepared.some(entry => entry.teamConflictCallId || entry.delivery === 'preload')) return {action: 'continue'};
+      }
+      if (signal?.aborted || !message.teamInternal || message.stopReason !== 'stop') return;
       if (reminded) return {action: 'end'};
       reminded = true;
-      steeringRequest = true;
       agent.steer({role: 'user', content: [{type: 'text', text: bareFinalReminder}],
         timestamp: Date.now(), teamInternal: true});
       return {action: 'continue'};
     },
     beforeToolCall: async ({toolCall, args}) => {
-      ensure(!toolError, 'tool_error', '前序工具失败，停止后续调用');
+      ensure(!unknownOutcome, 'unknown_outcome', '前序工具执行结果未知，停止后续调用');
       await beforeRequest?.();
       if (stoppedByTool) {
         skippedTools.set(toolCall.id, 'stop');
         return {block: true, reason: 'Agent 已停止工作'};
       }
-      const publicSpeech = toolCall.name === 'broadcast_to_team' && args.audience === 'user';
-      const endsTurn = terminalTools.includes(toolCall.name) ||
-        (toolCall.name === 'satisfy_item' && args.wait_for_review !== false);
-      if (channelConflict && (publicSpeech || endsTurn)) {
+      const tool = tools.find(tool => tool.name === toolCall.name);
+      const background = toolCall.async === true && backgroundTools.has(toolCall.name);
+      if (channelConflict && (toolCall.name === 'broadcast' || toolCall.name === 'stop_working')) {
         skippedTools.set(toolCall.id, 'channel_conflict');
-        return {block: true, reason: '已跳过，请先处理本批次的公开发言冲突'};
+        return {block: true, reason: '已跳过，请先处理本批次的广播冲突'};
       }
+      if (background) tool.markBackground(args);
     },
     afterToolCall: context => {
+      reminded = false;
       const speech = context.result.details?.channelMessage;
       if (speech) {
-        channelConflict = {callId: context.toolCall.id, message: speech};
+        channelConflict = {callId: context.toolCall.id, seq: speech};
         return {isError: true, terminate: false};
       }
       if (context.isError || context.result.details?.ok === false) {
-        return {isError: true, terminate: !canRepair(context.toolCall.name, context.args, context.result)};
+        unknownOutcome ||= context.result.details?.unknown === true;
+        return {isError: true, terminate: unknownOutcome};
       }
-      stoppedByTool = terminalTools.includes(context.toolCall.name) ||
-        Boolean(bareFinalReminder && context.result.details?.endTurn);
+      stoppedByTool = !context.result.details?.asyncQueued && (terminalTools.includes(context.toolCall.name) ||
+        Boolean(bareFinalReminder && context.result.details?.endTurn));
     }});
   agent.subscribe(event => {
     if (event.type === 'tool_execution_start') toolArguments.set(event.toolCallId, event.args);
@@ -131,21 +216,13 @@ export async function createAgent(settings, {transport, messages = [], tools = [
       const args = toolArguments.get(event.toolCallId);
       toolArguments.delete(event.toolCallId);
       if (skipped) return onEvent(event);
-      if (event.result?.details?.channelMessage) {
-        event.recoverable = true;
-      } else if (event.isError || event.result?.details?.ok === false) {
+      if (event.isError || event.result?.details?.ok === false) {
         const tool = tools.find(candidate => candidate.name === event.toolName);
         if (tool && !event.result?.details?.unknown) {
           try { validate(tool.parameters, args); }
           catch { event.invalidArguments = true; }
         }
-        const count = (repairs.get(event.toolName) || 0) + 1;
-        event.recoverable = canRepair(event.toolName, event.args, event.result) && count <= 2;
-        if (event.recoverable) {
-          repairs.set(event.toolName, count);
-          pendingRepairs.add(event.toolName);
-        } else toolError = true;
-      } else pendingRepairs.delete(event.toolName);
+      }
     }
     return onEvent(event);
   });
@@ -164,37 +241,24 @@ export async function runAgent(settings, prompt, options = {}) {
   options.signal?.addEventListener('abort', abort, {once: true});
   try {
     if (options.signal?.aborted) return {status: 'cancelled', messages: agent.state.messages, events};
-    await agent.prompt(prompt);
+    const completed = options.preloadToolResults?.() ?? [];
+    await agent.prompt(completed.length ? [
+      {role: 'user', content: [{type: 'text', text: prompt}], timestamp: Date.now()}, ...completed,
+    ] : prompt);
     const final = agent.state.messages.filter(message => message.role === 'assistant').at(-1);
-    const unresolved = new Set();
-    let fatalTool;
-    for (const event of events) {
-      if (event.type !== 'tool_execution_end' || event.skippedAfterStop || event.skippedAfterChannelConflict ||
-        event.result?.details?.channelMessage) continue;
-      if (event.isError || event.result?.details?.ok === false) {
-        if (!event.recoverable) {
-          fatalTool = event;
-          break;
-        }
-        unresolved.add(event.toolName);
-      } else unresolved.delete(event.toolName);
-    }
-    const toolFailed = fatalTool || unresolved.size > 0;
+    const fatalTool = events.find(event => event.type === 'tool_execution_end' && event.result?.details?.unknown === true);
     const terminalTool = final?.stopReason === 'toolUse' && events.findLast(event =>
       event.type === 'tool_execution_end' && (options.terminalTools?.includes(event.toolName) ||
         options.bareFinalReminder && event.result?.details?.endTurn) &&
-      !event.isError && event.result?.details?.ok === true);
+      !event.isError && event.result?.details?.ok === true && !event.result.details.asyncQueued);
     const status = final?.stopReason === 'aborted' ? 'cancelled' :
-      toolFailed || (final?.stopReason !== 'stop' && !terminalTool) ? 'error' : 'ended';
-    const toolCode = fatalTool?.result?.details?.code;
-    const toolName = fatalTool?.toolName ?? [...unresolved].join(', ');
+      fatalTool || (final?.stopReason !== 'stop' && !terminalTool && !final?.teamDeferred) ? 'error' : 'ended';
     const error = final?.errorMessage ||
-      (toolFailed ? `tool_error: ${toolName} 调用失败${toolCode ? ` (${toolCode})` : ''}` : undefined) ||
+      (fatalTool ? `unknown_outcome: ${fatalTool.toolName} 执行结果未知` : undefined) ||
       (status === 'error' && final?.stopReason === 'length' ? 'output_limit: 模型达到输出上限' : undefined);
     if (status === 'error') {
       const failure = fatalTool ? {code: toolFailure(fatalTool), tool_name: fatalTool.toolName} :
-        final?.stopReason === 'length' ? {code: 'output_limit'} :
-        toolFailed ? {code: 'tool_error'} : requestFailure;
+        final?.stopReason === 'length' ? {code: 'output_limit'} : requestFailure;
       options.onFailure?.(failure);
     }
     return {status, error: error && redact(error), messages: agent.state.messages, events, review: '未独立互审',

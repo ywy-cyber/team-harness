@@ -1,0 +1,4 @@
+{
+  "system_prompt": "示例：用户的普通群聊由系统共享，点名指定优先处理者，其他成员无需转达。请用完整的团队规范替换此示例；默认全文见 src/domain/harness-prompt.mjs。",
+  "expected_revision": "替换为 GET /api/v2/harness 返回的 revision"
+}

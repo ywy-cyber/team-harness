@@ -2,7 +2,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
-import {loadConfig, loadProfiles, effectiveConfig, redact, redactValue} from '../../infrastructure/config.mjs';
+import {loadConfig, effectiveConfig, redact, redactValue} from '../../infrastructure/config.mjs';
 
 export const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
 
@@ -11,69 +11,65 @@ function option(args, name, fallback) {
   return index < 0 ? fallback : args[index + 1];
 }
 
-async function main(args) {
+export async function main(args) {
   const command = args[0] || 'help';
   if (command === 'help') {
     return {entry: 'node src/interfaces/cli/main.mjs', commands: ['config [--file FILE] [--profile NAME]',
-      'agent --file FILE --prompt TEXT [--session ID]', 'accept --stage P1|P2|P3|P4|P5|P6|P7|P8|V1|V2|V3|V4|V5|V6|V7|V8|V9|conversations|trace|cancel-generation|command-idempotency|dispatch-recovery|session-broadcast|all',
-      'api --method GET|POST|PATCH|DELETE --path /api/tasks --body JSON [--input JSON_FILE] [--db FILE]',
-      'serve [--file FILE] --port PORT （由 project-launcher 调用）'],
-      defaults: {config: 'configs/teamharness.example.json', serve: 'configs/teamharness.json',
-        database: 'var/data/harness.sqlite'},
+      'api --method GET|POST|PATCH|DELETE --path /api/v2/state [--body JSON 或 --input JSON_FILE] （仅 HARNESS_RUNTIME_MODE=rust-http）',
+      'maintenance cutover-audit --db MAIN_DB （只读审计停机并 checkpoint 后的默认库及保存库）',
+      'maintenance discard-dispatch --db SESSION_DB --id ID [--apply PREVIEW_TOKEN] （默认只读预览，应用前停服）',
+      'acceptance prepare|status|snapshot CAMPAIGN CASE ROUND',
+      'acceptance bind CAMPAIGN CASE ROUND SESSION_UUID',
+      'acceptance compare CAMPAIGN CASE OLD_ROUND NEW_ROUND',
+      'init-db --db MAIN_DB （仅创建新库，不覆盖已有库）'],
+      defaults: {config: 'configs/teamharness.example.json', database: 'var/data/harness.sqlite'},
+      runtime: 'HARNESS_RUNTIME_MODE=rust-http：api 只请求 HARNESS_RUST_HTTP_ORIGIN；Node 本地 server/agent/serve 已删除，不回退 Node',
       network: '示例配置关闭网络；真实请求需单独授权'};
   }
-  if (command === 'accept') {
-    const {accept} = await import('../../../tests/accept.mjs');
-    return accept(option(args, 'stage', 'all'), projectRoot);
+  if (command === 'acceptance') {
+    const {acceptance} = await import('./acceptance.mjs');
+    return acceptance(args.slice(1), {projectRoot});
   }
-  const configFile = option(args, 'file', path.join(projectRoot, 'configs',
-    command === 'serve' ? 'teamharness.json' : 'teamharness.example.json'));
+  if (command === 'maintenance') {
+    const {maintenance} = await import('../../infrastructure/maintenance.mjs');
+    const result = maintenance(args.slice(1));
+    if (result.operation === 'cutover-audit' && !result.ready) process.exitCode = 2;
+    return result;
+  }
+  if (command === 'init-db') {
+    if (args.length !== 3 || args[1] !== '--db' || !args[2]) throw new Error('用法：init-db --db MAIN_DB');
+    const {initializeDatabase} = await import('./init-db.mjs');
+    return initializeDatabase(path.resolve(args[2]));
+  }
+  if (command === 'api') {
+    const mode = process.env.HARNESS_RUNTIME_MODE ?? 'node';
+    if (mode !== 'rust-http') {
+      throw Object.assign(new Error('Node 本地服务已删除；api 仅支持 HARNESS_RUNTIME_MODE=rust-http'),
+        {code: 'runtime_removed'});
+    }
+    const {dispatchRustHttp} = await import('./rust-http.mjs');
+    return dispatchRustHttp(args.slice(1), process.env.HARNESS_RUST_HTTP_ORIGIN);
+  }
+  const configFile = option(args, 'file', path.join(projectRoot, 'configs/teamharness.example.json'));
   const settings = loadConfig(configFile, option(args, 'profile'));
   if (command === 'config') return effectiveConfig(settings);
-  if (['api', 'agent', 'serve'].includes(command)) {
-    const {Store} = await import('../../infrastructure/store.mjs');
-    const {ConversationApplication} = await import('../../application/conversations.mjs');
-    const databasePath = option(args, 'db', path.join(projectRoot, 'var/data/harness.sqlite'));
-    const catalog = loadProfiles(configFile);
-    const store = new Store(databasePath);
-    const application = new ConversationApplication(store, settings, {databasePath,
-      presets: catalog.presets, profiles: catalog.profiles,
-      defaultProfile: catalog.active, activeProfile: option(args, 'profile')});
-    if (command === 'serve') {
-      if (process.env.HARNESS_LAUNCHER_APPROVED !== '1') {
-        store.close();
-        throw new Error('服务未获启动授权；只能由登记的project-launcher在批准后调用');
-      }
-      const port = Number(option(args, 'port', '8765'));
-      const {server} = await import('../http/server.mjs');
-      const instance = server(application, path.join(projectRoot, 'src/interfaces'), port);
-      instance.listen(port, '127.0.0.1', () => application.recoverTeamDispatch());
-      return {service: 'starting', host: '127.0.0.1', port};
-    }
-    try {
-      if (command === 'agent') {
-        const id = option(args, 'session') || application.runtime.session(application.settings).id;
-        const abort = () => application.runtime.control(id, 'cancel');
-        process.once('SIGINT', abort);
-        try {
-          const result = await application.runtime.prompt(id, option(args, 'prompt', ''));
-          if (result.status !== 'ended') process.exitCode = 1;
-          return result;
-        } finally { process.removeListener('SIGINT', abort); }
-      }
-      const input = option(args, 'input');
-      const body = input ? JSON.parse(fs.readFileSync(input, 'utf8')) : JSON.parse(option(args, 'body', '{}'));
-      return await application.dispatch(option(args, 'method', 'GET'), option(args, 'path', '/api/tasks'), body);
-    } finally {
-      await application.waitForTeamWork();
-      application.closeConversations();
-      store.close();
-    }
-  }
   throw new Error(`未知命令: ${command}`);
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+const entryPath = process.argv[1] ? (() => {
+  try { return fs.realpathSync(path.resolve(process.argv[1])); }
+  catch { return path.resolve(process.argv[1]); }
+})() : '';
+const modulePath = (() => {
+  try { return fs.realpathSync(fileURLToPath(import.meta.url)); }
+  catch { return fileURLToPath(import.meta.url); }
+})();
+if (entryPath && entryPath === modulePath) {
+  // 进程级兜底：记录（脱敏）后再退出，不让后台异常静默消失。
+  const reportCrash = error => console.error(JSON.stringify({error: error?.code || error?.name,
+    message: redact(String(error?.message ?? error))}));
+  process.on('unhandledRejection', reportCrash);
+  process.on('uncaughtException', error => { reportCrash(error); process.exitCode = 1; });
   main(process.argv.slice(2)).then(result => console.log(JSON.stringify(redactValue(result), null, 2)))
     .catch(error => {
       console.error(JSON.stringify({error: error.code || error.name, message: redact(error.message)}));

@@ -1,0 +1,140 @@
+use serde_json::{Value, json};
+use std::collections::BTreeSet;
+use teamharness_permission_policy::OPTIONAL_TOOLS;
+
+pub const INVALID_PATCH: &str = "config: 仅接受 tools、skills、reasoning_effort 或 revision；工作规范请使用 workspace-prompt";
+pub const DENIED_TOOL: &str = "permission: 只能选择 Agent 默认工具中已注册的可选工具";
+pub const UNAVAILABLE: &str = "permission: 成员工具配置不可用";
+pub const CONFLICT: &str = "conflict: 成员配置已改变，请重新打开配置后再保存";
+const REASONING_OPTIONS: [&str; 6] = ["default", "off", "low", "medium", "high", "max"];
+
+/// 校验并生成新的成员覆盖。工具的装载范围只由 Agent 版本默认值/可用工具决定，
+/// 会话权限不参与这里的选择；写入只允许已注册且未受限的可选工具。
+pub fn next_override(current: Option<&Value>, projection: &Value, patch: &Value) -> Result<Value, &'static str> {
+    let fields = patch.as_object().filter(|fields| !fields.is_empty()).ok_or(INVALID_PATCH)?;
+    if fields.keys().any(|key| !matches!(key.as_str(),
+        "tools" | "skills" | "reasoning_effort" | "revision"))
+    {
+        return Err(INVALID_PATCH);
+    }
+    if projection["availability"] != "configured" { return Err(UNAVAILABLE); }
+    let available = tool_names(&projection["available_tools"])?;
+    let defaults = tool_names(&projection["defaults"]["tools"])?;
+    let fixed = tool_names(&projection["core_tools"])?;
+    let unsupported = tool_names(&projection["unsupported_tools"])?;
+    let restricted = tool_names(&projection["restricted_tools"])?;
+    let blocked = |name: &str| !OPTIONAL_TOOLS.contains(&name) || fixed.contains(name) || unsupported.contains(name)
+        || restricted.contains(name);
+    if defaults.iter().any(|name| blocked(name)) || available.iter().any(|name| blocked(name) || !defaults.contains(name)) {
+        return Err(UNAVAILABLE);
+    }
+    let mut next = match current {
+        None | Some(Value::Null) => json!({}),
+        Some(value) if value.is_object() => value.clone(),
+        _ => return Err(UNAVAILABLE),
+    };
+    let current_revision = next.get("revision").and_then(Value::as_u64).unwrap_or(0);
+    if let Some(revision) = fields.get("revision") {
+        if !revision.as_u64().is_some_and(|value| value == current_revision) { return Err(CONFLICT); }
+    }
+    let next_fields = next.as_object_mut().ok_or(UNAVAILABLE)?;
+    if let Some(requested) = fields.get("skills") {
+        if requested.is_null() {
+            next_fields.remove("skills");
+        } else {
+            let allowed = tool_names(&projection["available_skills"])?;
+            let names = teamharness_agent_library::skills::parse(requested).map_err(|_| INVALID_PATCH)?;
+            if names.iter().any(|name| !allowed.contains(name.as_str())) {
+                return Err("permission: 只能选择该 Agent 已授权的技能");
+            }
+            next_fields.insert("skills".into(), requested.clone());
+        }
+    }
+    if let Some(requested) = fields.get("tools") {
+        if requested.is_null() {
+            next_fields.remove("tools");
+            next_fields.remove("workspaceReadTools");
+        } else {
+            let tools = requested.as_array().ok_or(INVALID_PATCH)?;
+            let mut seen = BTreeSet::new();
+            for tool in tools {
+                let name = tool.as_str().ok_or(DENIED_TOOL)?;
+                if !seen.insert(name) || !available.contains(name) {
+                    return Err(DENIED_TOOL);
+                }
+            }
+            next_fields.insert("tools".into(), requested.clone());
+        }
+    }
+    if let Some(effort) = fields.get("reasoning_effort") {
+        match effort {
+            Value::Null => { next_fields.remove("reasoning_effort"); }
+            Value::String(text) if REASONING_OPTIONS.contains(&text.as_str()) => {
+                next_fields.insert("reasoning_effort".into(), effort.clone());
+            }
+            _ => return Err("config: 思考程度必须是 default/off/low/medium/high/max 之一"),
+        }
+    }
+    Ok(next)
+}
+
+fn tool_names(value: &Value) -> Result<BTreeSet<&str>, &'static str> {
+    let array = value.as_array().ok_or(UNAVAILABLE)?;
+    let tools = array.iter().map(|value| value.as_str().ok_or(UNAVAILABLE))
+        .collect::<Result<BTreeSet<_>, _>>()?;
+    if tools.len() != array.len() { return Err(UNAVAILABLE); }
+    Ok(tools)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn projection() -> Value {
+        json!({"availability":"configured", "available_tools":["read","write","edit","bash"],
+            "defaults":{"tools":["read","write","edit","bash"]}, "tools":["read"],
+            "core_tools":["stop_working","send_message"],"unsupported_tools":[],"restricted_tools":[]})
+    }
+
+    #[test]
+    fn session_skills_are_a_subset_or_inherited() {
+        let mut projected = projection();
+        projected["available_skills"] = json!(["search","fetch"]);
+        let selected = json!({"skills":["fetch"]});
+        assert_eq!(next_override(None, &projected, &selected), Ok(selected.clone()));
+        assert!(next_override(None, &projected, &json!({"skills":["other"]})).is_err());
+        assert_eq!(next_override(Some(&selected), &projected, &json!({"skills":null})), Ok(json!({})));
+    }
+
+    #[test]
+    fn allows_optional_tools_reasoning_but_not_personal_prompt() {
+        let projected = projection();
+        let current = json!({"agents_md":"old", "workspaceReadTools":true, "tools":["read"], "revision":2});
+        assert_eq!(next_override(Some(&current), &projected, &json!({"tools":["write","edit","bash"],
+            "reasoning_effort":"medium", "revision":2})),
+            Ok(json!({"agents_md":"old","workspaceReadTools":true,"tools":["write","edit","bash"],
+                "revision":2,"reasoning_effort":"medium"})));
+        assert_eq!(next_override(None,&projected,&json!({"personal_prompt":"不应覆盖"})),Err(INVALID_PATCH));
+        assert_eq!(next_override(Some(&current), &projected, &json!({"tools":null})), Ok(json!({"agents_md":"old","revision":2})));
+        assert_eq!(next_override(None, &projected, &json!({"tools":[]})), Ok(json!({"tools":[]})));
+    }
+
+    #[test]
+    fn rejects_unknown_required_duplicate_and_inconsistent_tools() {
+        let mut projected = projection();
+        for tools in [json!(["exec"]), json!(["write","write"]), json!(["stop_working"]),
+            json!(["read","unknown"]), json!([true])] {
+            assert_eq!(next_override(None, &projected, &json!({"tools":tools})), Err(DENIED_TOOL));
+        }
+        assert_eq!(next_override(None, &projected, &json!({"tools":[],"agents_md":"bad","extra":1})), Err(INVALID_PATCH));
+        assert_eq!(next_override(Some(&json!({"revision":1})), &projected, &json!({"reasoning_effort":"high","revision":2})), Err(CONFLICT));
+        assert_eq!(next_override(None, &projected, &json!({"reasoning_effort":"turbo"})), Err("config: 思考程度必须是 default/off/low/medium/high/max 之一"));
+        projected["defaults"]["tools"] = json!(["read","write"]);
+        projected["available_tools"] = json!(["read","bash"]);
+        assert_eq!(next_override(None, &projected, &json!({"tools":null})), Err(UNAVAILABLE));
+        projected["defaults"]["tools"] = json!(["exec"]);
+        assert_eq!(next_override(None, &projected, &json!({"tools":null})), Err(UNAVAILABLE));
+        projected["availability"] = json!("offline");
+        assert_eq!(next_override(None, &projected, &json!({"tools":[]})), Err(UNAVAILABLE));
+    }
+}

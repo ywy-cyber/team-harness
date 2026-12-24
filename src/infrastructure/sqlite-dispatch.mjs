@@ -22,12 +22,6 @@ export class SqliteDispatch {
     `).run(generation, agent, JSON.stringify(context)).lastInsertRowid);
   }
 
-  pending(generation) {
-    return this.database.prepare(`
-      SELECT id, agent, context FROM team_dispatch WHERE generation = ? AND status = 'pending' ORDER BY id
-    `).all(generation).map(row => ({...row, context: JSON.parse(row.context)}));
-  }
-
   claim(id, generation) {
     return Boolean(this.database.prepare(`
       UPDATE team_dispatch AS candidate SET status = 'claimed', claimant_pid = ?
@@ -50,40 +44,5 @@ export class SqliteDispatch {
     this.database.prepare(`
       UPDATE team_dispatch SET status = ? WHERE id = ? AND status = 'claimed'
     `).run(status, id);
-  }
-
-  finishDelivered(id, generation) {
-    this.database.prepare(`
-      UPDATE team_dispatch SET status = 'finished' WHERE id = ? AND generation = ? AND status = 'pending'
-    `).run(id, generation);
-  }
-
-  bindSession(id, sessionId) {
-    this.database.prepare(`
-      UPDATE team_dispatch SET session_id = ? WHERE id = ? AND status = 'claimed'
-    `).run(sessionId, id);
-  }
-
-  discardBefore(generation) {
-    this.database.prepare(`
-      UPDATE team_dispatch SET status = 'discarded'
-      WHERE generation < ? AND status IN ('pending', 'claimed')
-    `).run(generation);
-  }
-
-  recover(isAlive) {
-    const claimed = this.database.prepare(`
-      SELECT id, claimant_pid FROM team_dispatch WHERE status = 'claimed'
-    `).all();
-    for (const {id, claimant_pid: pid} of claimed) {
-      if (!isAlive(pid)) this.finish(id, 'needs_check');
-    }
-  }
-
-  needsCheck() {
-    return this.database.prepare(`
-      SELECT id, generation, agent, context, session_id
-      FROM team_dispatch WHERE status = 'needs_check' ORDER BY id
-    `).all().map(row => ({...row, context: JSON.parse(row.context)}));
   }
 }
